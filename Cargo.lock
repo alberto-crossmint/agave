@@ -252,14 +252,20 @@ dependencies = [
  "openssl",
  "rand 0.9.4",
  "solana-ed25519-program",
+ "solana-hash 4.5.0",
  "solana-instruction",
  "solana-keccak-hasher",
+ "solana-keypair",
  "solana-message",
  "solana-precompile-error",
  "solana-pubkey 4.2.0",
  "solana-sdk-ids",
  "solana-secp256k1-program",
  "solana-secp256r1-program",
+ "solana-sha256-hasher",
+ "solana-signature",
+ "solana-signer",
+ "solana-system-interface 3.2.0",
 ]
 
 [[package]]
