@@ -40,21 +40,7 @@ pub fn verify(
         return Err(PrecompileError::InvalidInstructionDataSize);
     }
 
-    // Parse half order from constant
-    let half_order: BigNum =
-        BigNum::from_slice(&SECP256R1_HALF_ORDER).map_err(|_| PrecompileError::InvalidSignature)?;
-
-    // Parse order - 1 from constant
-    let order_minus_one: BigNum = BigNum::from_slice(&SECP256R1_ORDER_MINUS_ONE)
-        .map_err(|_| PrecompileError::InvalidSignature)?;
-
-    // Create a BigNum for 1
-    let one = BigNum::from_u32(1).map_err(|_| PrecompileError::InvalidSignature)?;
-
-    // Define curve group
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)
-        .map_err(|_| PrecompileError::InvalidSignature)?;
-    let mut ctx = BigNumContext::new().map_err(|_| PrecompileError::InvalidSignature)?;
+    let mut verifier = Secp256r1Verifier::new()?;
 
     for i in 0..num_signatures {
         let start = i
@@ -95,16 +81,65 @@ pub fn verify(
             offsets.message_data_size as usize,
         )?;
 
+        verifier.verify_one(signature, pubkey, message)?;
+    }
+    Ok(())
+}
+
+/// Reusable verifier for individual secp256r1 (P-256) signatures.
+///
+/// Hoists the curve group and range constants so a batch of verifications
+/// pays their construction once. `verify_one` implements the canonical
+/// per-signature rules — `1 <= r <= n-1`, `1 <= s <= n/2` (mandatory low-S),
+/// point validity, ECDSA over SHA256(message) — shared by the precompile and
+/// reusable by transaction-level secp256r1 signer verification.
+pub(crate) struct Secp256r1Verifier {
+    half_order: BigNum,
+    order_minus_one: BigNum,
+    one: BigNum,
+    group: EcGroup,
+    ctx: BigNumContext,
+}
+
+impl Secp256r1Verifier {
+    pub(crate) fn new() -> Result<Self, PrecompileError> {
+        Ok(Self {
+            // Parse half order from constant
+            half_order: BigNum::from_slice(&SECP256R1_HALF_ORDER)
+                .map_err(|_| PrecompileError::InvalidSignature)?,
+            // Parse order - 1 from constant
+            order_minus_one: BigNum::from_slice(&SECP256R1_ORDER_MINUS_ONE)
+                .map_err(|_| PrecompileError::InvalidSignature)?,
+            one: BigNum::from_u32(1).map_err(|_| PrecompileError::InvalidSignature)?,
+            group: EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)
+                .map_err(|_| PrecompileError::InvalidSignature)?,
+            ctx: BigNumContext::new().map_err(|_| PrecompileError::InvalidSignature)?,
+        })
+    }
+
+    pub(crate) fn verify_one(
+        &mut self,
+        signature: &[u8],
+        pubkey: &[u8],
+        message: &[u8],
+    ) -> Result<(), PrecompileError> {
+        if signature.len() != SIGNATURE_SERIALIZED_SIZE {
+            return Err(PrecompileError::InvalidSignature);
+        }
+        if pubkey.len() != COMPRESSED_PUBKEY_SERIALIZED_SIZE {
+            return Err(PrecompileError::InvalidPublicKey);
+        }
+
         let r_bignum = BigNum::from_slice(&signature[..FIELD_SIZE])
             .map_err(|_| PrecompileError::InvalidSignature)?;
         let s_bignum = BigNum::from_slice(&signature[FIELD_SIZE..])
             .map_err(|_| PrecompileError::InvalidSignature)?;
 
         // Check that the signature is generally in range
-        let within_range = r_bignum >= one
-            && r_bignum <= order_minus_one
-            && s_bignum >= one
-            && s_bignum <= half_order;
+        let within_range = r_bignum >= self.one
+            && r_bignum <= self.order_minus_one
+            && s_bignum >= self.one
+            && s_bignum <= self.half_order;
 
         if !within_range {
             return Err(PrecompileError::InvalidSignature);
@@ -115,9 +150,9 @@ pub fn verify(
             .and_then(|sig| sig.to_der())
             .map_err(|_| PrecompileError::InvalidSignature)?;
 
-        let public_key_point = EcPoint::from_bytes(&group, pubkey, &mut ctx)
+        let public_key_point = EcPoint::from_bytes(&self.group, pubkey, &mut self.ctx)
             .map_err(|_| PrecompileError::InvalidPublicKey)?;
-        let public_key = EcKey::from_public_key(&group, &public_key_point)
+        let public_key = EcKey::from_public_key(&self.group, &public_key_point)
             .map_err(|_| PrecompileError::InvalidPublicKey)?;
         let public_key_as_pkey =
             PKey::from_ec_key(public_key).map_err(|_| PrecompileError::InvalidPublicKey)?;
@@ -135,8 +170,8 @@ pub fn verify(
         {
             return Err(PrecompileError::InvalidSignature);
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn get_data_slice<'a>(
@@ -603,5 +638,52 @@ mod tests {
             .checked_mul(&our_half_order, &BigNum::from_u32(2).unwrap(), &mut ctx)
             .unwrap();
         assert_eq!(double_half_order, expected_order_minus_one);
+    }
+
+    #[test]
+    fn test_verify_one() {
+        agave_logger::setup();
+        let message = b"hello";
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let signing_key = EcKey::generate(&group).unwrap();
+        let signature = sign_message(message, &signing_key.private_key_to_der().unwrap()).unwrap();
+        let mut ctx = BigNumContext::new().unwrap();
+        let pubkey: [u8; COMPRESSED_PUBKEY_SERIALIZED_SIZE] = signing_key
+            .public_key()
+            .to_bytes(
+                &group,
+                openssl::ec::PointConversionForm::COMPRESSED,
+                &mut ctx,
+            )
+            .unwrap()
+            .try_into()
+            .unwrap();
+
+        let mut verifier = Secp256r1Verifier::new().unwrap();
+
+        // A valid low-S signature verifies.
+        assert_eq!(verifier.verify_one(&signature, &pubkey, message), Ok(()));
+
+        // The high-S sibling (r, order - s) is rejected as non-canonical.
+        let order = BigNum::from_slice(&SECP256R1_ORDER).unwrap();
+        let s = BigNum::from_slice(&signature[FIELD_SIZE..]).unwrap();
+        let mut high_s = BigNum::new().unwrap();
+        high_s.checked_sub(&order, &s).unwrap();
+        let mut malleated = signature;
+        malleated[FIELD_SIZE..].copy_from_slice(&high_s.to_vec_padded(FIELD_SIZE as i32).unwrap());
+        assert_eq!(
+            verifier.verify_one(&malleated, &pubkey, message),
+            Err(PrecompileError::InvalidSignature)
+        );
+
+        // Malformed input lengths are rejected, not panicked on.
+        assert_eq!(
+            verifier.verify_one(&signature[1..], &pubkey, message),
+            Err(PrecompileError::InvalidSignature)
+        );
+        assert_eq!(
+            verifier.verify_one(&signature, &pubkey[1..], message),
+            Err(PrecompileError::InvalidPublicKey)
+        );
     }
 }
